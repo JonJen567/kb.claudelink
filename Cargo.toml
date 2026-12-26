@@ -1,11 +1,11 @@
 [package]
 name = "claude-link"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 description = "Lets two people's Claude Code sessions talk and work together."
 publish = false
 # Updates come from the releases of this repository.
-repository = "https://github.com/JonJen567/claude-link"
+repository = "https://github.com/JonJen567/kb.claudelink"
 
 [profile.release]
 strip = true
@@ -19,7 +19,8 @@ anyhow = "1.0.105"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "json", "query"] }
 base64 = "0.23.1"
 ed25519-dalek = "3.0.0"
-eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
+# Without "clipboard", copy and paste work inside the app only, and nothing says so.
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "accesskit", "clipboard"] }
 futures-util = "0.3.34"
 getrandom = "0.4.4"
 hkdf = "0.13.0"

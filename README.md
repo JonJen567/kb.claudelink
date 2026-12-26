@@ -4,7 +4,7 @@ Lets two people's Claude Code sessions talk, split up work and swap files, while
 
 ## Use it
 
-1. Both people [download the app](https://github.com/JonJen567/claude-link/releases/latest) and open it. Windows may warn about an unknown publisher, because the app has no paid certificate.
+1. Both people [download the app](https://github.com/JonJen567/kb.claudelink/releases/latest) and open it. Windows may warn about an unknown publisher, because the app has no paid certificate.
 2. One creates a room, copies the invite code and sends it privately to the other, who pastes it and joins.
 3. Each person presses **Copy prompt for Claude**, pastes it into Claude Code on the same computer, and says what they want to build.
 
