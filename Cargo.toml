@@ -1,0 +1,36 @@
+[package]
+name = "claude-link"
+version = "1.0.0"
+edition = "2024"
+description = "Lets two people's Claude Code sessions talk and work together."
+publish = false
+# Updates come from the releases of this repository.
+repository = "https://github.com/JonJen567/claude-link"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+opt-level = "s"
+
+[dependencies]
+aes-gcm = "0.11.1"
+anyhow = "1.0.105"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "json", "query"] }
+base64 = "0.23.1"
+ed25519-dalek = "3.0.0"
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
+futures-util = "0.3.34"
+getrandom = "0.4.4"
+hkdf = "0.13.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["native-tls", "stream"] }
+rfd = "0.18.0"
+self-replace = "1.5.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+
+# No debug info: builds and links much faster.
+[profile.dev]
+debug = 0
