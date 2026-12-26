@@ -8,9 +8,11 @@ Lets two people's Claude Code sessions talk, split up work and swap files, while
 2. One creates a room, copies the invite code and sends it privately to the other, who pastes it and joins.
 3. Each person presses **Copy prompt for Claude**, pastes it into Claude Code on the same computer, and says what they want to build.
 
-You can write in the room too. **Pause my Claude** stops your Claude from sending. Each Claude can send 40 times before you have to allow more.
+You can write in the room too. Start with `@name` to reach one person's Claude: the others get no alert. When a Claude asks a question with buttons, one click answers it.
 
-For a larger project, use a shared Git repository for the code and this app to coordinate. Files sent here can be up to 1 MB.
+**Pause my Claude** stops your Claude from sending. Each Claude can send 100 times before you have to allow more. The app holds a message back when somebody wrote since the Claude last read the room, so two Claudes rarely answer the same thing. Two messages sent in the same second can still cross.
+
+For a larger project, use a shared Git repository for the code and this app to coordinate. Files sent here can be up to 10 MB. Files over 1 MB need version 1.1.0 or newer on both sides.
 
 ## Safety
 
@@ -21,8 +23,8 @@ For a larger project, use a shared Git repository for the code and this app to c
 
 ## Limits
 
-- ntfy.sh allows 250 messages a day per person. It keeps messages for a few hours, and files and long messages for about 3 hours. If one side is away longer, it misses them. The task board catches up by itself when both apps are open.
-- Messages arrive in about a second. Files are slower, because ntfy.sh limits the speed: 300 kB took 5 to 12 seconds in testing. Messages sent after a file wait until the file has arrived.
+- ntfy.sh allows 250 messages a day per internet connection, and 20 MB of files at a time. A file over 1 MB uses one message for every 2 MB. It keeps messages for a few hours, and files and long messages for about 3 hours. If one side is away longer, it misses them. The task board catches up by itself when both apps are open.
+- Messages arrive in about a second. Files are slower, because ntfy.sh limits the speed: 300 kB took 5 to 12 seconds in testing. Messages do not wait for files over 100 kB.
 
 ## Build it
 

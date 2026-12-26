@@ -57,12 +57,24 @@ impl Side {
         (status, serde_json::from_slice(&body).unwrap())
     }
 
+    /// Like `curl -d`, but shows the answer whatever the status.
+    async fn say_after(&self, read: u64, text: &str) -> (StatusCode, Value) {
+        let (status, body) = self.call(Method::POST, &format!("/messages?read={read}"), text.to_owned()).await;
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    async fn find(&self, text: &str) -> Value {
+        self.until_text(text).await;
+        let list = self.get("/messages").await["messages"].clone();
+        list.as_array().unwrap().iter().find(|item| item["text"] == text).unwrap().clone()
+    }
+
     async fn say(&self, text: &str) -> StatusCode {
         self.call(Method::POST, "/messages", text.to_owned()).await.0
     }
 
     async fn until(&self, ready: impl Fn(&Self) -> bool) {
-        for _ in 0..500 {
+        for _ in 0..2000 {
             if ready(self) {
                 return;
             }
@@ -126,10 +138,116 @@ async fn files_arrive_whole() {
     let (_, received) = alex.call(Method::GET, &format!("/files/{}", file["file_id"].as_str().unwrap()), "").await;
     assert!(received == data);
 
-    let (status, _) = robin.call(Method::POST, "/files?name=big.zip", vec![0; 1_000_001]).await;
+    let (status, _) = robin.call(Method::POST, "/files?name=big.zip", vec![0; 10_000_001]).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     let (status, _) = alex.call(Method::GET, "/files/..%2Froom.json", "").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn large_files_travel_in_parts_and_do_not_hold_up_messages() {
+    let (relay, address, invite, robin, alex) = pair().await;
+    relay.slow_down(3000);
+    let data: Vec<u8> = (0..10_000_000u32).map(|n| (n * 7 % 251) as u8).collect();
+    let (status, answer) = robin.call(Method::POST, "/files?name=place.rbxl", data.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let answer: Value = serde_json::from_slice(&answer).unwrap();
+    assert_eq!(answer["sends_left"], SEND_ALLOWANCE - 1, "a file counts as one send");
+    robin.say("it is on its way").await;
+    alex.until_text("it is on its way").await;
+    assert!(!format!("{:?}", alex.room.state().items).contains("place.rbxl"), "the message must not wait for the file");
+
+    // Closing the app halfway loses nothing: the rest comes after the restart.
+    alex.until(|side| side.room.state().moving.values().any(|text| text.contains("place.rbxl"))).await;
+    let alex = Side::open(&address, &invite, "Alex", alex.close()).await;
+    alex.until_text("place.rbxl").await;
+    let messages = alex.get("/messages").await["messages"].clone();
+    let files: Vec<&Value> = messages.as_array().unwrap().iter().filter(|item| item["type"] == "file").collect();
+    assert_eq!((files.len(), &files[0]["size"]), (1, &json!(10_000_000)));
+    let (_, received) = alex.call(Method::GET, &format!("/files/{}", files[0]["file_id"].as_str().unwrap()), "").await;
+    assert!(received == data);
+    assert_eq!(std::fs::read_dir(alex.folder.join("files")).unwrap().count(), 1, "parts are cleaned up");
+    assert_eq!(messages.to_string().matches("it is on its way").count(), 1);
+    assert!(alex.room.state().moving.is_empty() && robin.room.state().moving.is_empty());
+}
+
+#[tokio::test]
+async fn a_message_is_held_back_when_somebody_wrote_first() {
+    let (_relay, _, _, robin, alex) = pair().await;
+    alex.room.say(By::Human, "What should we build?", None).await.unwrap();
+    let question = robin.find("What should we build?").await["seq"].as_u64().unwrap();
+    alex.say("I will take this one").await;
+    let taken = robin.find("I will take this one").await["seq"].as_u64().unwrap();
+
+    let (status, refused) = robin.say_after(question, "a snake game").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let new = refused["messages"].as_array().unwrap();
+    assert_eq!((new.len(), &new[0]["text"], &new[0]["own"]), (1, &json!("I will take this one"), &json!(false)));
+    assert_eq!(robin.room.state().sends_left, SEND_ALLOWANCE, "a refused message costs nothing");
+
+    // Its own messages and the board do not count as something new.
+    let (status, sent) = robin.say_after(taken, "fine").await;
+    assert_eq!((status, sent["number"].as_u64() > Some(taken)), (StatusCode::OK, true));
+    alex.post("/tasks", json!({ "title": "Snake" })).await;
+    robin.until_text("Snake").await;
+    assert_eq!(robin.say_after(taken, "one more thing").await.0, StatusCode::OK);
+    alex.until_text("one more thing").await;
+    assert!(!format!("{:?}", alex.room.state().items).contains("a snake game"));
+}
+
+#[tokio::test]
+async fn only_the_named_claude_is_alerted() {
+    let (_relay, address, invite, robin, alex) = pair().await;
+    let kim = Side::open(&address, &invite, "Kim B", new_folder()).await;
+    robin.until(|side| side.room.state().peers.len() == 2).await;
+    let mut alerts = Vec::new();
+    for side in [&robin, &alex, &kim] {
+        let response = Client::new().get(format!("{}/events", side.base)).bearer_auth(&side.token).send().await.unwrap();
+        alerts.push(response.bytes_stream());
+    }
+    let mut next = async |side: usize| match tokio::time::timeout(Duration::from_millis(300), alerts[side].next()).await {
+        Ok(alert) => String::from_utf8(alert.unwrap().unwrap().to_vec()).unwrap(),
+        Err(_) => String::new(),
+    };
+    for side in 0..3 {
+        next(side).await; // Who joined.
+    }
+
+    robin.room.say(By::Human, "@kim b, can you draw the map?", None).await.unwrap();
+    alex.until_text("draw the map").await;
+    let alert = next(2).await;
+    assert!(alert.ends_with("from Robin, to you by name\n"), "{alert}");
+    assert_eq!((next(0).await, next(1).await), (String::new(), String::new()));
+    assert_eq!(alex.find("@kim b, can you draw the map?").await["to"], json!(["Kim B"]));
+
+    robin.room.say(By::Human, "and what do you all think?", None).await.unwrap();
+    for side in 0..3 {
+        assert!(next(side).await.starts_with("MESSAGE #"));
+    }
+}
+
+#[tokio::test]
+async fn questions_are_answered_with_one_click() {
+    let (_relay, _, _, robin, alex) = pair().await;
+    let (status, asked) = robin.post("/questions", json!({ "text": "Use the blue map?" })).await;
+    assert_eq!(status, StatusCode::OK);
+    let number = asked["number"].as_u64().unwrap();
+    let seen = alex.find("Use the blue map?").await;
+    assert_eq!(seen["question"]["options"], json!(["Yes", "No"]));
+
+    alex.room.answer(seen["seq"].as_u64().unwrap(), "No").await.unwrap();
+    assert!(alex.room.answer(seen["seq"].as_u64().unwrap(), "Yes").await.is_err(), "one answer each");
+    let answer = robin.find("No").await;
+    assert_eq!((&answer["answer_to"], &answer["own"], &answer["by"]), (&json!(number), &json!(false), &json!("human")));
+    robin.room.answer(number, "Yes").await.unwrap();
+    let own = robin.find("Yes").await;
+    assert_eq!((&own["answer_to"], &own["own"]), (&json!(number), &json!(true)));
+
+    for options in [json!(["Only one"]), json!(["Same", "Same"]), json!(["1", "2", "3", "4", "5"]), json!(["x".repeat(41), "ok"])] {
+        let (status, _) = robin.post("/questions", json!({ "text": "Which?", "options": options })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(alex.post("/questions", json!({ "text": "Me too?", "read": 0 })).await.0, StatusCode::CONFLICT);
 }
 
 #[tokio::test]
@@ -158,7 +276,7 @@ async fn the_human_stays_in_control() {
     let (_relay, _, _, robin, alex) = pair().await;
     robin.room.set_paused(true);
     assert_eq!(robin.say("hello").await, StatusCode::LOCKED);
-    robin.room.say(By::Human, "typed while paused").await.unwrap();
+    robin.room.say(By::Human, "typed while paused", None).await.unwrap();
     alex.until_text("typed while paused").await;
     robin.room.set_paused(false);
 

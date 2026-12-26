@@ -1,5 +1,6 @@
 //! The window: a start screen, then the conversation next to the shared board.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -10,7 +11,7 @@ use anyhow::Result;
 use claude_link::board::{Action, Details, Status, Task};
 use claude_link::crypto::new_invite;
 use claude_link::error::LinkError;
-use claude_link::room::{By, Item, Room, SEND_ALLOWANCE, What};
+use claude_link::room::{By, Item, MAX_FILE, Room, SEND_ALLOWANCE, What};
 use claude_link::update::Updater;
 use eframe::egui::{self, Align, Button, CentralPanel, Frame, Key, KeyboardShortcut, Label, Layout, Margin, Modifiers, Panel, Response, RichText, ScrollArea, Stroke, TextEdit, Ui, vec2};
 
@@ -277,7 +278,7 @@ impl App {
 
         let text = format!("Your Claude can send {sends_left} more times.");
         ui.label(RichText::new(text).color(if sends_left == 0 { colors.warning } else { colors.muted }));
-        if sends_left < 10 && ui.button(format!("Allow {SEND_ALLOWANCE} more")).clicked() {
+        if sends_left < SEND_ALLOWANCE / 4 && ui.button(format!("Allow {SEND_ALLOWANCE} more")).clicked() {
             room.allow_more();
         }
         ui.add_space(8.0);
@@ -362,7 +363,7 @@ impl App {
         let new_line = KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter);
         ui.horizontal(|ui| {
             let field = TextEdit::multiline(&mut self.message)
-                .hint_text("Write to everyone in the room")
+                .hint_text("Write to everyone, or start with @name to reach one Claude")
                 .desired_rows(2)
                 .desired_width(ui.available_width() - 154.0)
                 .margin(Margin::symmetric(10, 8))
@@ -373,7 +374,7 @@ impl App {
             let clicked = ui.add_enabled(ready, primary("Send", palette(ui))).clicked();
             if ready && (entered || clicked) {
                 let text = std::mem::take(&mut self.message);
-                self.send(Some(text.clone()), |room| async move { room.say(By::Human, &text).await });
+                self.send(Some(text.clone()), |room| async move { room.say(By::Human, &text, None).await.map(drop) });
             }
             if ui.button("Send file").clicked() {
                 self.pick_file();
@@ -384,6 +385,9 @@ impl App {
     fn pick_file(&mut self) {
         let Some(path) = rfd::FileDialog::new().pick_file() else { return };
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if std::fs::metadata(&path).is_ok_and(|found| found.len() > MAX_FILE as u64) {
+            return self.say(LinkError::TooLarge.to_string(), true);
+        }
         match std::fs::read(&path) {
             Ok(data) => self.send(None, |room| async move { room.send_file(By::Human, &name, "", &data).await }),
             Err(error) => self.say(format!("Could not read {name}: {error}"), true),
@@ -401,7 +405,10 @@ impl App {
 
     fn conversation(&mut self, ui: &mut Ui, room: &Arc<Room>) {
         let colors = palette(ui);
-        let items = room.state().items.clone();
+        let (items, answered, moving) = {
+            let state = room.state();
+            (state.items.clone(), state.answered(), state.moving.values().cloned().collect::<Vec<_>>())
+        };
         ScrollArea::vertical().auto_shrink(false).stick_to_bottom(true).show(ui, |ui| {
             ui.add_space(12.0);
             if items.is_empty() {
@@ -409,7 +416,25 @@ impl App {
             }
             for item in &items {
                 match &item.what {
-                    What::Chat { text } => bubble(ui, item, |ui| rich_text(ui, text)),
+                    What::Chat { text, question, answer_to, .. } => bubble(ui, item, |ui| {
+                        if let Some(about) = answer_to.and_then(|seq| question_text(&items, seq)) {
+                            ui.add(Label::new(RichText::new(format!("Answer to “{about}”")).small().color(colors.muted)).wrap());
+                        }
+                        rich_text(ui, text);
+                        let Some(question) = question.as_ref().filter(|_| item.is_for(&room.me.name)) else { return };
+                        if answered.contains(&item.seq) {
+                            ui.label(RichText::new("You answered").small().color(colors.muted));
+                            return;
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            for option in &question.options {
+                                if ui.add(primary(option, colors)).clicked() {
+                                    let (seq, option) = (item.seq, option.clone());
+                                    self.send(None, |room| async move { room.answer(seq, &option).await });
+                                }
+                            }
+                        });
+                    }),
                     What::File { file_id, file_name, size, note } => bubble(ui, item, |ui| {
                         ui.label(RichText::new(file_name).font(strong(15.0)));
                         ui.label(RichText::new(file_size(*size)).small().color(colors.muted));
@@ -423,6 +448,9 @@ impl App {
                     What::Task { title, action, .. } => event(ui, &format!("{} {} “{title}”", sender(item), action.past())),
                     What::Note { text } => event(ui, text),
                 }
+            }
+            for progress in &moving {
+                event(ui, progress);
             }
             ui.add_space(12.0);
         });
@@ -514,11 +542,26 @@ fn step(ui: &mut Ui, done: bool, text: &str) {
 }
 
 fn sender(item: &Item) -> String {
-    match (item.own, item.by) {
+    let from = match (item.own, item.by) {
         (true, By::Human) => "You".into(),
         (true, By::Claude) => "Your Claude".into(),
         (false, _) => item.sender(),
+    };
+    match &item.what {
+        What::Chat { to, .. } if !to.is_empty() => format!("{from} to {}", to.join(", ")),
+        _ => from,
     }
+}
+
+/// The start of a question, to show above its answer.
+fn question_text(items: &VecDeque<Item>, seq: u64) -> Option<String> {
+    let item = items.iter().find(|item| item.seq == seq)?;
+    let What::Chat { text, .. } = &item.what else { return None };
+    let mut short: String = text.chars().take(80).collect();
+    if short.len() < text.len() {
+        short.push('…');
+    }
+    Some(short)
 }
 
 /// Your side sits to the right, the other side to the left.

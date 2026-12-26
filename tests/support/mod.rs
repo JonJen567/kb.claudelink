@@ -1,7 +1,9 @@
 //! A small stand-in for an ntfy server, with the parts the app uses.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -18,6 +20,8 @@ pub struct Relay {
     log: Mutex<Vec<Value>>,
     files: Mutex<HashMap<String, Bytes>>,
     live: broadcast::Sender<Value>,
+    /// How long a large file takes to download, in milliseconds.
+    slow: AtomicU64,
 }
 
 impl Relay {
@@ -30,15 +34,21 @@ impl Relay {
             log: Mutex::default(),
             files: Mutex::default(),
             live: broadcast::Sender::new(1000),
+            slow: AtomicU64::new(0),
         });
         let routes = Router::new()
             .route("/{topic}", put(publish))
             .route("/{topic}/json", get(subscribe))
             .route("/file/{id}", get(file))
-            .layer(DefaultBodyLimit::max(2_000_000))
+            .layer(DefaultBodyLimit::max(2_097_152))
             .with_state(relay.clone());
         tokio::spawn(async move { axum::serve(listener, routes).await });
         (relay, base)
+    }
+
+    #[allow(dead_code)]
+    pub fn slow_down(&self, milliseconds: u64) {
+        self.slow.store(milliseconds, Ordering::Relaxed);
     }
 
     /// Everything the relay operator could see, as one text.
@@ -56,7 +66,7 @@ async fn publish(State(relay): State<Arc<Relay>>, Path(topic): Path<String>, hea
     let mut event = json!({ "id": id, "time": time, "event": "message", "topic": topic });
     if headers.contains_key("filename") {
         event["message"] = "You received a file: m.bin".into();
-        event["attachment"] = json!({ "name": "m.bin", "url": format!("{}file/{id}", relay.base) });
+        event["attachment"] = json!({ "name": "m.bin", "size": body.len(), "url": format!("{}file/{id}", relay.base) });
         relay.files.lock().unwrap().insert(id, body);
     } else {
         assert!(body.len() <= 4096, "ntfy would turn this into an attachment");
@@ -81,5 +91,9 @@ async fn subscribe(State(relay): State<Arc<Relay>>, Path(topic): Path<String>, Q
 }
 
 async fn file(State(relay): State<Arc<Relay>>, Path(id): Path<String>) -> Result<Bytes, StatusCode> {
-    relay.files.lock().unwrap().get(&id).cloned().ok_or(StatusCode::NOT_FOUND)
+    let found = relay.files.lock().unwrap().get(&id).cloned().ok_or(StatusCode::NOT_FOUND)?;
+    if found.len() > 100_000 {
+        tokio::time::sleep(Duration::from_millis(relay.slow.load(Ordering::Relaxed))).await;
+    }
+    Ok(found)
 }

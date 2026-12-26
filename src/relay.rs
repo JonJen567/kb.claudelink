@@ -1,23 +1,32 @@
 //! Carries sealed packets through an ntfy server.
 
+use std::collections::{HashSet, VecDeque};
 use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use reqwest::{Client, StatusCode, Url};
 use serde::Deserialize;
+use tokio::sync::Semaphore;
 
 use crate::error::{LinkError, Result};
 
 /// ntfy turns bodies over 4096 bytes into attachments.
 const INLINE_LIMIT: usize = 3800;
 const MAX_DOWNLOAD: usize = 2_200_000;
+/// Smaller attachments are long messages, which keep their place in the
+/// conversation. Larger ones are files, and messages do not wait for them.
+const LONG_MESSAGE: u64 = 100_000;
+const DOWNLOADS_AT_ONCE: usize = 3;
 /// ntfy sends a keepalive every 45 seconds, so longer silence means a dead line.
 const SILENCE: Duration = Duration::from_secs(120);
 /// ntfy.sh can send attachments as slowly as 25 kB/s, so a download may take
 /// long as long as data keeps coming.
 const DOWNLOAD_STALL: Duration = Duration::from_secs(30);
+/// The slowest upload that still counts as working, in bytes per second.
+const SLOW_UPLOAD: u64 = 20_000;
 
 pub struct Relay {
     http: Client,
@@ -28,8 +37,33 @@ pub struct Relay {
 /// Receives what the relay delivers.
 pub trait Sink: Send + Sync {
     fn online(&self, online: bool);
-    /// `at` is the relay's clock in seconds. `cursor` marks the place to resume from.
-    fn packet(&self, sealed: Option<Vec<u8>>, at: u64, cursor: String) -> impl Future<Output = ()> + Send;
+    /// `at` is the relay's clock in seconds.
+    fn packet(&self, sealed: Option<Vec<u8>>, at: u64) -> impl Future<Output = ()> + Send;
+    /// Everything up to `cursor` is handled, so the next connection can start after it.
+    fn reached(&self, cursor: String);
+}
+
+/// Keeps track of events that are finished in another order than they came.
+struct Progress {
+    cursor: String,
+    open: VecDeque<String>,
+    /// Finished events after the cursor. They come again after a reconnect.
+    done: HashSet<String>,
+}
+
+impl Progress {
+    /// Moves the cursor past every event that has nothing unfinished before it.
+    fn finish(&mut self, id: String, sink: &impl Sink) {
+        self.done.insert(id);
+        let mut moved = false;
+        while let Some(id) = self.open.pop_front_if(|id| self.done.remove(id)) {
+            self.cursor = id;
+            moved = true;
+        }
+        if moved {
+            sink.reached(self.cursor.clone());
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -45,6 +79,8 @@ struct Event {
 #[derive(Deserialize)]
 struct Attachment {
     url: String,
+    #[serde(default)]
+    size: u64,
 }
 
 impl Relay {
@@ -58,11 +94,8 @@ impl Relay {
     }
 
     pub async fn publish(&self, sealed: Vec<u8>) -> Result<()> {
-        let request = self
-            .http
-            .put(self.address(&self.topic))
-            .header("Firebase", "no")
-            .timeout(Duration::from_secs(60));
+        let patience = Duration::from_secs(60 + sealed.len() as u64 / SLOW_UPLOAD);
+        let request = self.http.put(self.address(&self.topic)).header("Firebase", "no").timeout(patience);
         let text = STANDARD.encode(&sealed);
         let request = if text.len() <= INLINE_LIMIT {
             request.body(text)
@@ -73,16 +106,18 @@ impl Relay {
         match status {
             status if status.is_success() => Ok(()),
             StatusCode::TOO_MANY_REQUESTS => Err(LinkError::RelayLimit),
-            StatusCode::PAYLOAD_TOO_LARGE => Err(LinkError::TooLarge),
+            // One packet always fits, so this is about everything sent lately.
+            StatusCode::PAYLOAD_TOO_LARGE => Err(LinkError::RelayFull),
             status => Err(LinkError::Relay(status.as_u16())),
         }
     }
 
     /// Listens until the surrounding task is stopped, reconnecting as needed.
-    pub async fn listen(&self, mut cursor: String, sink: &impl Sink) {
+    pub async fn listen(&self, cursor: String, sink: &impl Sink) {
+        let mut progress = Progress { cursor, open: VecDeque::new(), done: HashSet::new() };
         let mut failures = 0;
         loop {
-            if self.listen_once(&mut cursor, &mut failures, sink).await.is_err() {
+            if self.listen_once(&mut progress, &mut failures, sink).await.is_err() {
                 failures += 1;
             }
             sink.online(false);
@@ -90,16 +125,28 @@ impl Relay {
         }
     }
 
-    async fn listen_once(&self, cursor: &mut String, failures: &mut u32, sink: &impl Sink) -> anyhow::Result<()> {
+    async fn listen_once(&self, progress: &mut Progress, failures: &mut u32, sink: &impl Sink) -> anyhow::Result<()> {
+        progress.open.clear();
         let mut address = self.address(&format!("{}/json", self.topic));
-        address.query_pairs_mut().append_pair("since", cursor);
+        address.query_pairs_mut().append_pair("since", &progress.cursor);
         let response = tokio::time::timeout(SILENCE, self.http.get(address).send()).await??.error_for_status()?;
         *failures = 0;
         sink.online(true);
 
+        let turns = Semaphore::new(DOWNLOADS_AT_ONCE);
+        let mut downloads = FuturesUnordered::new();
         let mut chunks = response.bytes_stream();
         let mut pending = Vec::new();
-        while let Some(chunk) = tokio::time::timeout(SILENCE, chunks.next()).await? {
+        loop {
+            let chunk = tokio::select! {
+                Some((id, time, sealed)) = downloads.next() => {
+                    sink.packet(sealed, time).await;
+                    progress.finish(id, sink);
+                    continue;
+                }
+                chunk = tokio::time::timeout(SILENCE, chunks.next()) => chunk?,
+            };
+            let Some(chunk) = chunk else { return Ok(()) };
             pending.extend_from_slice(&chunk?);
             while let Some(end) = pending.iter().position(|&b| b == b'\n') {
                 let line: Vec<u8> = pending.drain(..=end).collect();
@@ -107,15 +154,27 @@ impl Relay {
                 if event.event != "message" {
                     continue;
                 }
+                progress.open.push_back(event.id.clone());
+                if progress.done.contains(&event.id) {
+                    progress.finish(event.id, sink);
+                    continue;
+                }
                 let sealed = match event.attachment {
-                    Some(attachment) => self.download(&attachment.url).await,
+                    Some(file) if file.size > LONG_MESSAGE => {
+                        let turns = &turns;
+                        downloads.push(async move {
+                            let _turn = turns.acquire().await;
+                            (event.id, event.time, self.download(&file.url).await)
+                        });
+                        continue;
+                    }
+                    Some(message) => self.download(&message.url).await,
                     None => STANDARD.decode(&event.message).ok(),
                 };
-                cursor.clone_from(&event.id);
-                sink.packet(sealed, event.time, event.id).await;
+                sink.packet(sealed, event.time).await;
+                progress.finish(event.id, sink);
             }
         }
-        Ok(())
     }
 
     /// Returns nothing when the attachment is gone, so one lost file cannot block the channel.

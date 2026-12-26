@@ -1,6 +1,6 @@
 //! One room: the conversation, the board and the files that two sides share.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -17,10 +17,20 @@ use crate::crypto::{Keys, random_hex};
 use crate::error::{LinkError, Result};
 use crate::relay::{Relay, Sink};
 
-pub const SEND_ALLOWANCE: u32 = 40;
-pub const MAX_FILE: usize = 1_000_000;
+pub const SEND_ALLOWANCE: u32 = 100;
+pub const MAX_FILE: usize = 10_000_000;
+/// Files up to this size travel in one packet, which every version can read.
+const WHOLE_FILE: usize = 1_000_000;
+/// Larger files travel in parts, because ntfy.sh takes at most 2 MiB at a time.
+const PART: usize = 2_000_000;
+/// The relay drops files after 3 hours, so older parts never become a whole file.
+const PART_LIFE: Duration = Duration::from_secs(6 * 60 * 60);
+/// Which packets this version can read. 2 added files in parts.
+const FORMAT: u32 = 2;
 const MAX_TEXT: usize = 16_000;
 const MAX_NAME: usize = 24;
+const MAX_OPTIONS: usize = 4;
+const MAX_OPTION: usize = 40;
 const KEPT_ITEMS: usize = 500;
 const KEPT_IDS: usize = 5000;
 /// Older greetings come from the relay's history and need no answer.
@@ -33,13 +43,16 @@ pub enum By {
     Claude,
 }
 
-/// What travels between the two sides, inside the encryption.
+/// What travels between the two sides, inside the encryption. The bytes of a
+/// file part follow after a line break.
 #[derive(Serialize, Deserialize)]
 struct Packet {
     id: String,
     peer: String,
     name: String,
     by: By,
+    #[serde(default)]
+    format: u32,
     #[serde(flatten)]
     body: Body,
 }
@@ -49,13 +62,53 @@ struct Packet {
 enum Body {
     Hello { tasks: Vec<Task> },
     Sync { tasks: Vec<Task> },
-    Chat { text: String },
+    Chat {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        question: Option<Question>,
+        /// The id of the question that this answers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answers: Option<String>,
+    },
     Task { task: Task, action: Action },
     File { file_name: String, note: String, data: String },
+    Part(Part),
+}
+
+/// Makes the people in the room see one button per option.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Question {
+    pub id: String,
+    pub options: Vec<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Part {
+    /// The same for all parts of one file.
+    transfer: String,
+    index: usize,
+    /// Of the whole file.
+    size: usize,
+    file_name: String,
+    note: String,
+}
+
+impl Part {
+    fn count(&self) -> usize {
+        self.size.div_ceil(PART)
+    }
+
+    fn length(&self, index: usize) -> usize {
+        PART.min(self.size - index * PART)
+    }
+
+    fn is_sound(&self, data: &[u8]) -> bool {
+        is_id(&self.transfer) && self.size <= MAX_FILE && self.index < self.count() && data.len() == self.length(self.index)
+    }
 }
 
 /// One line of the conversation as this computer keeps it.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Item {
     pub seq: u64,
     pub at: u64,
@@ -70,7 +123,17 @@ pub struct Item {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum What {
-    Chat { text: String },
+    Chat {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        question: Option<Question>,
+        /// The number of the question that this answers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer_to: Option<u64>,
+        /// The people named with `@name`. Empty means everyone.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        to: Vec<String>,
+    },
     Task { task_id: String, title: String, action: Action },
     File { file_id: String, file_name: String, size: usize, note: String },
     Note { text: String },
@@ -90,6 +153,9 @@ impl Item {
         let seq = self.seq;
         let sender = if self.own { "your human, in the app".into() } else { self.sender() };
         match &self.what {
+            What::Chat { question: Some(_), .. } => format!("QUESTION #{seq} from {sender}, for the people in the room"),
+            What::Chat { answer_to: Some(question), .. } => format!("ANSWER #{seq} from {sender} to question #{question}"),
+            What::Chat { to, .. } if !to.is_empty() => format!("MESSAGE #{seq} from {sender}, to you by name"),
             What::Chat { .. } => format!("MESSAGE #{seq} from {sender}"),
             What::Task { task_id, action, .. } => format!("TASK {task_id} {} by {sender}", action.past()),
             What::File { .. } => format!("FILE #{seq} from {sender}"),
@@ -97,12 +163,22 @@ impl Item {
         }
     }
 
-    fn concerns_claude(&self) -> bool {
-        !(self.own && self.by == By::Claude)
+    /// Whether the message is for everyone or names this person.
+    pub fn is_for(&self, name: &str) -> bool {
+        match &self.what {
+            What::Chat { to, .. } => to.is_empty() || to.iter().any(|named| named == name),
+            _ => true,
+        }
+    }
+
+    fn is_from_own_claude(&self) -> bool {
+        self.own && self.by == By::Claude
     }
 }
 
+/// Fields that a saved room lacks get their default, so rooms survive an update.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct State {
     pub items: VecDeque<Item>,
     pub board: Board,
@@ -110,6 +186,14 @@ pub struct State {
     pub peers: BTreeMap<String, String>,
     pub sends_left: u32,
     pub paused: bool,
+    /// Files on their way, with what to show about them.
+    #[serde(skip)]
+    pub moving: BTreeMap<String, String>,
+    /// Questions whose answer is being sent.
+    #[serde(skip)]
+    answering: BTreeSet<u64>,
+    /// Which packets the other sides can read, by peer id.
+    formats: BTreeMap<String, u32>,
     next_seq: u64,
     delivered: u64,
     cursor: String,
@@ -124,6 +208,9 @@ impl Default for State {
             peers: BTreeMap::new(),
             sends_left: SEND_ALLOWANCE,
             paused: false,
+            moving: BTreeMap::new(),
+            answering: BTreeSet::new(),
+            formats: BTreeMap::new(),
             next_seq: 1,
             delivered: 0,
             cursor: "all".into(),
@@ -133,12 +220,42 @@ impl Default for State {
 }
 
 impl State {
-    fn push(&mut self, own: bool, by: By, name: &str, what: What) {
-        self.items.push_back(Item { seq: self.next_seq, at: now(), own, by, name: name.to_owned(), what });
+    /// Returns the number of the new item.
+    fn push(&mut self, own: bool, by: By, name: &str, what: What) -> u64 {
+        let seq = self.next_seq;
+        self.items.push_back(Item { seq, at: now(), own, by, name: name.to_owned(), what });
         self.next_seq += 1;
         if self.items.len() > KEPT_ITEMS {
             self.items.pop_front();
         }
+        seq
+    }
+
+    /// What others wrote after an item, as seen from this side's Claude.
+    fn written_after(&self, seq: u64) -> Vec<Item> {
+        let is_writing = |item: &&Item| matches!(item.what, What::Chat { .. } | What::File { .. });
+        self.items.iter().filter(|item| item.seq > seq && !item.is_from_own_claude()).filter(is_writing).cloned().collect()
+    }
+
+    /// Questions that the person on this side has answered.
+    pub fn answered(&self) -> BTreeSet<u64> {
+        let given = self.items.iter().filter(|item| item.own).filter_map(|item| match item.what {
+            What::Chat { answer_to, .. } => answer_to,
+            _ => None,
+        });
+        given.chain(self.answering.iter().copied()).collect()
+    }
+
+    fn question(&self, seq: u64) -> Option<&Question> {
+        self.items.iter().find(|item| item.seq == seq).and_then(|item| match &item.what {
+            What::Chat { question, .. } => question.as_ref(),
+            _ => None,
+        })
+    }
+
+    /// The people in the room that a text names with `@name`.
+    fn named(&self, me: &str, text: &str) -> Vec<String> {
+        named(text, self.peers.values().map(String::as_str).chain([me]))
     }
 
     fn note(&mut self, name: &str, text: String) {
@@ -176,6 +293,7 @@ impl Room {
     pub fn open(folder: &Path, relay: &str, invite: &str, me: Owner, repaint: Repaint) -> anyhow::Result<Arc<Self>> {
         let keys = Keys::from_invite(invite)?;
         fs::create_dir_all(folder.join("files"))?;
+        drop_old_parts(&folder.join("files"));
         let state = fs::read(folder.join("room.json"))
             .ok()
             .and_then(|saved| serde_json::from_slice(&saved).ok())
@@ -202,7 +320,7 @@ impl Room {
     async fn greet(&self) {
         loop {
             let tasks = self.state().board.all();
-            if self.is_online() && self.send(By::Human, Body::Hello { tasks }).await.is_ok() {
+            if self.is_online() && self.send(By::Human, None, Body::Hello { tasks }).await.is_ok() {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -250,28 +368,88 @@ impl Room {
 
     // Sending
 
-    async fn send(&self, by: By, body: Body) -> Result<()> {
-        let id = random_hex::<16>();
+    /// Takes one send from Claude's allowance. `read` is the last item that Claude
+    /// has read: if somebody wrote after it, nothing may be sent.
+    fn spend(&self, by: By, read: Option<u64>) -> Result<()> {
+        if by == By::Human {
+            return Ok(());
+        }
         self.update(|state| {
-            if by == By::Claude {
-                if state.paused {
-                    return Err(LinkError::Paused);
-                }
-                state.sends_left = state.sends_left.checked_sub(1).ok_or(LinkError::NoBudget)?;
+            if state.paused {
+                return Err(LinkError::Paused);
             }
-            state.remember(&id);
+            let unread = read.map(|read| state.written_after(read)).unwrap_or_default();
+            if !unread.is_empty() {
+                return Err(LinkError::Unread(unread));
+            }
+            state.sends_left = state.sends_left.checked_sub(1).ok_or(LinkError::NoBudget)?;
             Ok(())
-        })?;
-        let packet = Packet { id, peer: self.me.peer.clone(), name: self.me.name.clone(), by, body };
-        let json = serde_json::to_vec(&packet).expect("packets are plain data");
-        let result = self.relay.publish(self.keys.seal(&json)).await;
-        if result.is_err() && by == By::Claude {
+        })
+    }
+
+    fn refund(&self, by: By) {
+        if by == By::Claude {
             self.update(|state| state.sends_left += 1);
+        }
+    }
+
+    async fn send(&self, by: By, read: Option<u64>, body: Body) -> Result<()> {
+        self.spend(by, read)?;
+        let result = self.relay.publish(self.pack(by, body, &[])).await;
+        if result.is_err() {
+            self.refund(by);
         }
         result
     }
 
-    pub async fn say(&self, by: By, text: &str) -> Result<()> {
+    fn pack(&self, by: By, body: Body, data: &[u8]) -> Vec<u8> {
+        let id = random_hex::<16>();
+        self.state().remember(&id);
+        let packet = Packet { id, peer: self.me.peer.clone(), name: self.me.name.clone(), by, format: FORMAT, body };
+        let mut plain = serde_json::to_vec(&packet).expect("packets are plain data");
+        if !data.is_empty() {
+            plain.push(b'\n');
+            plain.extend_from_slice(data);
+        }
+        self.keys.seal(&plain)
+    }
+
+    /// Returns the number of the message.
+    pub async fn say(&self, by: By, text: &str, read: Option<u64>) -> Result<u64> {
+        self.chat(by, text, read, None, None).await
+    }
+
+    /// Asks the people in the room something they can answer with one click.
+    pub async fn ask(&self, text: &str, options: Vec<String>, read: Option<u64>) -> Result<u64> {
+        let given = options.len();
+        let options = clean_options(options);
+        if options.len() != given || options.len() < 2 {
+            let why = format!("Give 2 to {MAX_OPTIONS} different options of at most {MAX_OPTION} characters each.");
+            return Err(LinkError::Invalid(why));
+        }
+        let question = Question { id: random_hex::<16>(), options };
+        self.chat(By::Claude, text, read, Some(question), None).await
+    }
+
+    /// One click by the person on this side.
+    pub async fn answer(&self, seq: u64, option: &str) -> Result<()> {
+        let question = {
+            let mut state = self.state();
+            let question = state.question(seq).cloned().ok_or(LinkError::NotFound)?;
+            if state.answered().contains(&seq) {
+                return Err(LinkError::Conflict("You already answered that.".into()));
+            }
+            state.answering.insert(seq);
+            question.id
+        };
+        (self.repaint)();
+        let result = self.chat(By::Human, option, None, None, Some((seq, question))).await;
+        self.state().answering.remove(&seq);
+        (self.repaint)();
+        result.map(drop)
+    }
+
+    async fn chat(&self, by: By, text: &str, read: Option<u64>, question: Option<Question>, answer: Option<(u64, String)>) -> Result<u64> {
         let text = text.trim();
         if text.is_empty() {
             return Err(LinkError::Invalid("The message is empty.".into()));
@@ -279,9 +457,12 @@ impl Room {
         if text.len() > MAX_TEXT {
             return Err(LinkError::Invalid("The message is over 16000 bytes. Send it as a file.".into()));
         }
-        self.send(by, Body::Chat { text: text.into() }).await?;
-        self.update(|state| state.push(true, by, &self.me.name, What::Chat { text: text.into() }));
-        Ok(())
+        let (answer_to, answers) = answer.unzip();
+        self.send(by, read, Body::Chat { text: text.into(), question: question.clone(), answers }).await?;
+        Ok(self.update(|state| {
+            let to = state.named(&self.me.name, text);
+            state.push(true, by, &self.me.name, What::Chat { text: text.into(), question, answer_to, to })
+        }))
     }
 
     pub async fn send_file(&self, by: By, file_name: &str, note: &str, data: &[u8]) -> Result<()> {
@@ -290,11 +471,57 @@ impl Room {
         }
         let file_name = clean_file_name(file_name);
         let note: String = note.chars().take(500).collect();
-        let body = Body::File { file_name: file_name.clone(), note: note.clone(), data: STANDARD.encode(data) };
-        self.send(by, body).await?;
-        let what = What::File { file_id: String::new(), file_name, size: data.len(), note };
-        self.update(|state| state.push(true, by, &self.me.name, what));
+        if data.len() <= WHOLE_FILE {
+            let body = Body::File { file_name: file_name.clone(), note: note.clone(), data: STANDARD.encode(data) };
+            self.send(by, None, body).await?;
+        } else {
+            self.spend(by, None)?;
+            let transfer = random_hex::<16>();
+            let result = self.send_parts(by, &transfer, &file_name, &note, data).await;
+            self.update(|state| state.moving.remove(&transfer));
+            if result.is_err() {
+                self.refund(by);
+                return result;
+            }
+        }
+        self.update(|state| {
+            let what = What::File { file_id: String::new(), file_name, size: data.len(), note };
+            state.push(true, by, &self.me.name, what);
+            if data.len() > WHOLE_FILE {
+                let is_old = |peer: &String| state.formats.get(peer).is_none_or(|&format| format < 2);
+                let old: Vec<_> = state.peers.iter().filter(|(peer, _)| is_old(peer)).map(|(_, name)| name.clone()).collect();
+                for name in old {
+                    state.note(&self.me.name, format!("{name} may not get that file. Files over 1 MB need Claude Link 1.1.0 or newer on both sides."));
+                }
+            }
+        });
         Ok(())
+    }
+
+    async fn send_parts(&self, by: By, transfer: &str, file_name: &str, note: &str, data: &[u8]) -> Result<()> {
+        let count = data.len().div_ceil(PART);
+        for (index, bytes) in data.chunks(PART).enumerate() {
+            let progress = format!("Sending {file_name}: part {} of {count}", index + 1);
+            self.show_moving(transfer, progress);
+            let part = Part { transfer: transfer.into(), index, size: data.len(), file_name: file_name.into(), note: note.into() };
+            let sealed = self.pack(by, Body::Part(part), bytes);
+            // A part that arrives twice does no harm, so a bad moment on the line does not lose the file.
+            let mut result = self.relay.publish(sealed.clone()).await;
+            for wait in [2, 5] {
+                if result != Err(LinkError::Offline) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                result = self.relay.publish(sealed.clone()).await;
+            }
+            result?;
+        }
+        Ok(())
+    }
+
+    fn show_moving(&self, transfer: &str, progress: String) {
+        self.state().moving.insert(transfer.into(), progress);
+        (self.repaint)();
     }
 
     pub async fn add_task(&self, by: By, details: Details) -> Result<Task> {
@@ -308,7 +535,7 @@ impl Room {
     }
 
     async fn publish_task(&self, by: By, task: Task, action: Action) -> Result<Task> {
-        self.send(by, Body::Task { task: task.clone(), action }).await?;
+        self.send(by, None, Body::Task { task: task.clone(), action }).await?;
         self.update(|state| {
             if !state.board.merge(task.clone()) {
                 return Err(LinkError::Conflict("The other side changed that task first. Read the board again.".into()));
@@ -343,32 +570,39 @@ impl Room {
             self.update(|state| state.note(&self.me.name, "A message or file expired before it got here.".into()));
             return;
         };
-        let Some(packet) = self.keys.open(&sealed).and_then(|json| serde_json::from_slice::<Packet>(&json).ok()) else {
-            return;
+        let Some(plain) = self.keys.open(&sealed) else { return };
+        let (json, data) = match plain.iter().position(|&byte| byte == b'\n') {
+            Some(end) => (&plain[..end], &plain[end + 1..]),
+            None => (&plain[..], &[][..]),
         };
+        let Ok(packet) = serde_json::from_slice::<Packet>(json) else { return };
         if packet.peer == self.me.peer || !self.state().remember(&packet.id) {
             return;
         }
         let name = clean_name(&packet.name);
         let is_fresh_hello = matches!(packet.body, Body::Hello { .. }) && now().abs_diff(at) < FRESH_SECONDS;
-        let what = self.accept(packet.body);
+        let what = self.accept(packet.body, data);
         self.update(|state| {
+            state.formats.insert(packet.peer.clone(), packet.format);
             if state.peers.insert(packet.peer, name.clone()).is_none() {
                 state.note(&self.me.name, format!("{name} joined."));
             }
-            if let Some(what) = what {
+            if let Some(mut what) = what {
+                if let What::Chat { text, to, .. } = &mut what {
+                    *to = state.named(&self.me.name, text);
+                }
                 state.push(false, packet.by, &name, what);
             }
         });
         if is_fresh_hello {
             let tasks = self.state().board.all();
             // If this fails, the two boards still meet at the next greeting.
-            let _ = self.send(By::Human, Body::Sync { tasks }).await;
+            let _ = self.send(By::Human, None, Body::Sync { tasks }).await;
         }
     }
 
     /// Stores what a packet carries and returns what to show, if anything.
-    fn accept(&self, body: Body) -> Option<What> {
+    fn accept(&self, body: Body, data: &[u8]) -> Option<What> {
         match body {
             Body::Hello { tasks } | Body::Sync { tasks } => {
                 let mut state = self.state();
@@ -377,19 +611,58 @@ impl Room {
                 }
                 None
             }
-            Body::Chat { text } => Some(What::Chat { text: cut(text, MAX_TEXT) }),
+            Body::Chat { text, question, answers } => {
+                let question = question.filter(|question| is_id(&question.id)).map(|question| Question { options: clean_options(question.options), ..question });
+                let state = self.state();
+                let answer_to = answers.and_then(|id| {
+                    let numbers = state.items.iter().map(|item| item.seq);
+                    numbers.rev().find(|&seq| state.question(seq).is_some_and(|question| question.id == id))
+                });
+                Some(What::Chat { text: cut(text, MAX_TEXT), question, answer_to, to: Vec::new() })
+            }
             Body::Task { task, action } => {
                 let (task_id, title) = (task.id.clone(), task.title.clone());
                 self.state().board.merge(task).then_some(What::Task { task_id, title, action })
             }
             Body::File { file_name, note, data } => {
-                let data = STANDARD.decode(data).ok().filter(|data| data.len() <= MAX_FILE)?;
+                let data = STANDARD.decode(data).ok().filter(|data| data.len() <= WHOLE_FILE)?;
                 let file_id = random_hex::<16>();
                 fs::write(self.file_path(&file_id), &data).ok()?;
                 let note = note.chars().take(500).collect();
                 Some(What::File { file_id, file_name: clean_file_name(&file_name), size: data.len(), note })
             }
+            Body::Part(part) => self.keep_part(part, data),
         }
+    }
+
+    /// Keeps parts on disk, so a restart in between does not lose them. Returns
+    /// the file once all parts are here.
+    fn keep_part(&self, part: Part, data: &[u8]) -> Option<What> {
+        if !part.is_sound(data) {
+            return None;
+        }
+        drop_old_parts(&self.folder.join("files"));
+        let path = |index: usize| self.file_path(&format!("{}.{index}", part.transfer));
+        let draft = self.file_path(&format!("{}.new", part.transfer));
+        fs::write(&draft, data).and_then(|()| fs::rename(&draft, path(part.index))).ok()?;
+
+        let count = part.count();
+        let is_here = |index: &usize| fs::metadata(path(*index)).is_ok_and(|found| found.len() == part.length(*index) as u64);
+        let here = (0..count).filter(is_here).count();
+        let file_name = clean_file_name(&part.file_name);
+        if here < count {
+            self.show_moving(&part.transfer, format!("Receiving {file_name}: {here} of {count} parts are here"));
+            return None;
+        }
+        self.state().moving.remove(&part.transfer);
+        let whole: Vec<Vec<u8>> = (0..count).map(|index| fs::read(path(index))).collect::<std::io::Result<_>>().ok()?;
+        let file_id = random_hex::<16>();
+        fs::write(self.file_path(&file_id), whole.concat()).ok()?;
+        for index in 0..count {
+            let _ = fs::remove_file(path(index));
+        }
+        let note = part.note.chars().take(500).collect();
+        Some(What::File { file_id, file_name, size: part.size, note })
     }
 
     fn file_path(&self, file_id: &str) -> PathBuf {
@@ -397,8 +670,7 @@ impl Room {
     }
 
     pub fn read_file(&self, file_id: &str) -> Result<Vec<u8>> {
-        let is_id = file_id.len() == 32 && file_id.bytes().all(|b| b.is_ascii_hexdigit());
-        if !is_id {
+        if !is_id(file_id) {
             return Err(LinkError::NotFound);
         }
         fs::read(self.file_path(file_id)).map_err(|_| LinkError::NotFound)
@@ -418,7 +690,7 @@ impl Room {
         let alerts: Vec<String> = state
             .items
             .iter()
-            .filter(|item| item.seq > delivered && item.concerns_claude())
+            .filter(|item| item.seq > delivered && !item.is_from_own_claude() && item.is_for(&self.me.name))
             .map(Item::alert)
             .collect();
         state.delivered = state.next_seq - 1;
@@ -435,8 +707,11 @@ impl Sink for Room {
         self.announce();
     }
 
-    async fn packet(&self, sealed: Option<Vec<u8>>, at: u64, cursor: String) {
+    async fn packet(&self, sealed: Option<Vec<u8>>, at: u64) {
         self.receive(sealed, at).await;
+    }
+
+    fn reached(&self, cursor: String) {
         self.update(|state| state.cursor = cursor);
     }
 }
@@ -493,4 +768,88 @@ fn clean_file_name(name: &str) -> String {
 fn cut(mut text: String, limit: usize) -> String {
     text.truncate(text.floor_char_boundary(limit));
     text
+}
+
+fn is_id(text: &str) -> bool {
+    text.len() == 32 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn clean_options(options: Vec<String>) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    for option in options {
+        let option = option.trim();
+        let fits = !option.is_empty() && option.chars().count() <= MAX_OPTION && !option.contains(char::is_control);
+        if fits && kept.len() < MAX_OPTIONS && !kept.iter().any(|other| other == option) {
+            kept.push(option.into());
+        }
+    }
+    kept
+}
+
+/// Finds `@name` for the given people, whatever the case. Names can hold
+/// spaces, so the longest name that fits wins.
+fn named<'a>(text: &str, people: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut people: Vec<&str> = people.collect();
+    people.sort_by_key(|name| std::cmp::Reverse(name.len()));
+    let starts_with = |text: &str, name: &str| {
+        let mut rest = text.chars();
+        let fits = name.chars().all(|c| rest.next().is_some_and(|other| other.to_lowercase().eq(c.to_lowercase())));
+        fits && !rest.next().is_some_and(char::is_alphanumeric)
+    };
+    let mut found: Vec<String> = Vec::new();
+    for (at, _) in text.match_indices('@') {
+        // An address like robin@alex.com names nobody.
+        if text[..at].chars().next_back().is_some_and(char::is_alphanumeric) {
+            continue;
+        }
+        let hit = people.iter().find(|name| starts_with(&text[at + 1..], name));
+        if let Some(name) = hit.filter(|name| !found.iter().any(|other| other == *name)) {
+            found.push(name.to_string());
+        }
+    }
+    found
+}
+
+fn drop_old_parts(files: &Path) {
+    let Ok(entries) = fs::read_dir(files) else { return };
+    for entry in entries.flatten() {
+        let is_part = entry.file_name().to_string_lossy().contains('.');
+        let age = entry.metadata().and_then(|found| found.modified()).ok().and_then(|at| at.elapsed().ok());
+        if is_part && age.is_some_and(|age| age > PART_LIFE) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_who_is_named() {
+        let find = |text| named(text, ["Alex", "Alex B", "Åse", "Robin"].into_iter());
+        assert_eq!(find("@alex can you check?"), ["Alex"]);
+        assert_eq!(find("hey @Alex B, and @ÅSE's Claude"), ["Alex B", "Åse"]);
+        assert_eq!(find("@robin @Robin"), ["Robin"]);
+        assert!(find("@Alexander, robin@alex.com, @ Robin, Alex").is_empty());
+    }
+
+    #[test]
+    fn refuses_broken_parts() {
+        let part = |transfer: &str, index, size| Part { transfer: transfer.into(), index, size, file_name: String::new(), note: String::new() };
+        let id = "0123456789abcdef0123456789abcdef";
+        assert!(part(id, 1, PART + 3).is_sound(&[0; 3]));
+        assert!(!part(id, 1, PART + 3).is_sound(&[0; 4]));
+        assert!(!part(id, 2, PART + 3).is_sound(&[]));
+        assert!(!part(id, usize::MAX, usize::MAX).is_sound(&[0; 3]));
+        assert!(!part("../../0123456789abcdef0123456789", 1, PART + 3).is_sound(&[0; 3]));
+    }
+
+    #[test]
+    fn opens_rooms_saved_by_the_first_version() {
+        let saved = r#"{"items":[{"seq":1,"at":5,"own":true,"by":"human","name":"Robin","type":"chat","text":"hei"}],
+            "board":{},"peers":{"p":"Alex"},"sends_left":9,"paused":false,"next_seq":2,"delivered":1,"cursor":"abc","seen":["x"]}"#;
+        let state: State = serde_json::from_str(saved).unwrap();
+        assert_eq!((state.items.len(), state.sends_left, state.cursor.as_str()), (1, 9, "abc"));
+    }
 }
